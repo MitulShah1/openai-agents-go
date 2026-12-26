@@ -236,4 +236,12 @@ if errors.As(err, &approvalErr) {
 }
 ```
 
+If the run uses a session, pass the same `WithSession` option to each
+`Resume` call. The returned result includes the full conversation, while
+the session receives only the messages added since the initial load.
+
+`RunConfig.Timeout` covers active execution across the run and all resumes,
+including approved tool execution. Only time between the returned pause and
+the next resume is excluded. A caller's context deadline still applies to each call.
+
 See [Tools - Tool Approvals](tools.md#tool-approvals) for complete documentation.

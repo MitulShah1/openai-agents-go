@@ -1,6 +1,8 @@
 package agents
 
 import (
+	"time"
+
 	"github.com/openai/openai-go/v3"
 
 	"github.com/MitulShah1/openai-agents-go/tools"
@@ -36,6 +38,12 @@ type RunState struct {
 	// Used to enforce MaxTurns across pause/resume boundaries.
 	TurnCount int
 
+	// SessionPrefixLen counts messages already loaded from the session.
+	SessionPrefixLen int
+
+	// Elapsed is the execution time spent before pausing, excluding approval waits.
+	Elapsed time.Duration
+
 	// PendingToolCalls contains the tool calls awaiting approval decisions.
 	PendingToolCalls []openai.ChatCompletionMessageToolCallUnion
 
@@ -44,6 +52,15 @@ type RunState struct {
 
 	// Config is the run configuration that was in effect.
 	Config *RunConfig
+}
+
+// Record progress before returning the interrupted run to the caller.
+func recordPause(err error, prefixLen int, elapsed time.Duration, started time.Time) {
+	// Wrapped approval errors may belong to a nested run.
+	if pause, ok := err.(*ToolApprovalRequiredError); ok && pause.State != nil {
+		pause.State.SessionPrefixLen = prefixLen
+		pause.State.Elapsed = elapsed + time.Since(started)
+	}
 }
 
 // ToolApprovalRequiredError is returned when one or more tool calls require
