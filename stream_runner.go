@@ -100,6 +100,7 @@ func (r *Runner) executeStream(
 
 	// Apply timeout
 	var cancel context.CancelFunc
+	started := time.Now()
 	ctx, cancel = executor.ApplyTimeout(ctx)
 	defer cancel()
 
@@ -128,6 +129,7 @@ func (r *Runner) executeStream(
 	// Execute main agent loop with streaming
 	result, err := r.executeAgentLoopStream(ctx, agent, messages, contextParams, config, executor, approvalHandler, ch)
 	if err != nil {
+		recordPause(err, sessionPrefixLen, 0, started)
 		return result, err
 	}
 

@@ -330,38 +330,38 @@ deleteFileTool := tools.New(
 // Static approval requirement
 deleteFileTool.NeedsApproval = true
 
-// Or dynamic approval logic
-deleteFileTool.ApprovalFunc = func(args map[string]any) (bool, error) {
-    filename := args["filename"].(string)
-    return strings.HasPrefix(filename, "/tmp/"), nil // Only approve /tmp files
-}
+agent.Tools = []tools.Tool{deleteFileTool}
 
 // Handle approvals inline
-result, err := runner.Run(
-    ctx,
-    agent,
-    messages,
-    nil,
-    agents.WithApprovalHandler(func(req tools.ApprovalRequest) (bool, error) {
-        fmt.Printf("Approve %s with args %v? (y/n): ", req.Name, req.Args)
-        var response string
-        fmt.Scanln(&response)
-        return response == "y", nil
+getUserApproval := func(req tools.ApprovalRequest) bool {
+    fmt.Printf("Approve %s with args %v? (y/n): ", req.ToolName, req.Args)
+    var response string
+    fmt.Scanln(&response)
+    return response == "y"
+}
+result, err := runner.Run(ctx, agent, messages,
+    agents.WithApprovalHandler(func(req tools.ApprovalRequest) (*tools.ApprovalResponse, error) {
+        return &tools.ApprovalResponse{Approved: getUserApproval(req)}, nil
     }),
 )
+```
 
-// Or pause/resume workflow
-if errors.As(err, &agents.ToolApprovalRequiredError{}) {
-    approvalErr := err.(agents.ToolApprovalRequiredError)
-    
-    // Review requests
-    for i, req := range approvalErr.Requests {
-        approved := getUserApproval(req)
-        approvalErr.Requests[i].Approved = approved
+For a decision based on the call arguments, see [dynamic approval checks](docs/tools.md#dynamic-approval).
+
+To pause for approval, omit the inline handler. Pass the same session on each
+resume so only new messages are appended. The run and its resumes share one
+execution timeout. Time between an approval pause and the next resume does not count.
+
+```go
+sess := agents.WithSession(store, "chat")
+result, err := runner.Run(ctx, agent, messages, sess)
+var pause *agents.ToolApprovalRequiredError
+for errors.As(err, &pause) {
+    decisions := make(map[string]*tools.ApprovalResponse)
+    for _, req := range pause.Requests {
+        decisions[req.CallID] = &tools.ApprovalResponse{Approved: getUserApproval(req)}
     }
-    
-    // Resume execution
-    result, err = runner.Resume(ctx, approvalErr.State, approvalErr.Requests)
+    result, err = runner.Resume(ctx, pause.State, decisions, sess)
 }
 ```
 

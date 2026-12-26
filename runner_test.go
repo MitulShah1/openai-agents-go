@@ -295,11 +295,13 @@ type testModel struct {
 	response     *models.ModelResponse
 	err          error
 	callCount    int
+	deadline     time.Time
 	lastSettings models.ModelSettings // captures the last ModelSettings received
 }
 
-func (m *testModel) GetResponse(_ context.Context, _ openai.ChatCompletionNewParams, settings models.ModelSettings) (*models.ModelResponse, error) {
+func (m *testModel) GetResponse(ctx context.Context, _ openai.ChatCompletionNewParams, settings models.ModelSettings) (*models.ModelResponse, error) {
 	m.callCount++
+	m.deadline, _ = ctx.Deadline()
 	m.lastSettings = settings
 	if m.err != nil {
 		return nil, m.err

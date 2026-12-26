@@ -3,10 +3,15 @@ package agents
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 
+	"github.com/MitulShah1/openai-agents-go/models"
+	"github.com/MitulShah1/openai-agents-go/session"
 	"github.com/MitulShah1/openai-agents-go/tools"
 )
 
@@ -574,5 +579,113 @@ func TestCheckToolApprovals_StateCapture(t *testing.T) {
 	}
 	if state.PendingToolCalls[0].ID != "call_xyz" {
 		t.Errorf("state.PendingToolCalls[0].ID = %q, want 'call_xyz'", state.PendingToolCalls[0].ID)
+	}
+}
+
+func TestResumePreservesSessionAndTimeoutAcrossApprovals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store := session.NewMemorySession()
+		if err := store.Append(ctx, "chat", []openai.ChatCompletionMessageParamUnion{openai.UserMessage("prior")}); err != nil {
+			t.Fatal(err)
+		}
+		sess := WithSession(store, "chat")
+		agent := NewAgent("test")
+		agent.OnBeforeRun = func(context.Context, *Agent) error {
+			time.Sleep(2 * time.Second)
+			return nil
+		}
+		tool := tools.New("lookup", "lookup", nil, func(map[string]any, tools.ContextVariables) (any, error) {
+			time.Sleep(time.Second)
+			return "ok", nil
+		})
+		tool.NeedsApproval = true
+		agent.Tools = []tools.Tool{tool}
+		msg := openai.ChatCompletionMessage{Role: "assistant", ToolCalls: []openai.ChatCompletionMessageToolCallUnion{{
+			ID: "a", Type: "function", Function: openai.ChatCompletionMessageFunctionToolCallFunction{Name: "lookup", Arguments: "{}"},
+		}}}
+		completion := &openai.ChatCompletion{Choices: []openai.ChatCompletionChoice{{Message: msg}}}
+		model := &testModel{name: "test", response: &models.ModelResponse{Completion: completion}}
+		r := NewRunnerWithProvider(&testProvider{model: model})
+		cfg := &RunConfig{Timeout: 10 * time.Second, MaxTurns: 5}
+		input := []openai.ChatCompletionMessageParamUnion{openai.UserMessage("new")}
+		_, err := r.Run(ctx, agent, input, WithConfig(cfg), sess)
+		var result *Result
+		for i, id := range []string{"a", "b"} {
+			var pause *ToolApprovalRequiredError
+			if !errors.As(err, &pause) {
+				t.Fatalf("expected approval %s, got %v", id, err)
+			}
+			time.Sleep(time.Hour) // Waiting for a human does not consume execution time.
+			if i == 0 {
+				second := msg.ToolCalls[0]
+				second.ID = "b"
+				completion.Choices[0].Message.ToolCalls = []openai.ChatCompletionMessageToolCallUnion{second}
+			} else {
+				completion.Choices[0].Message = openai.ChatCompletionMessage{Role: "assistant", Content: "done"}
+			}
+			decisions := map[string]*tools.ApprovalResponse{id: {Approved: true}}
+			result, err = r.Resume(ctx, pause.State, decisions, sess)
+			if got, want := time.Until(model.deadline), time.Duration(7-i)*time.Second; got != want {
+				t.Errorf("after approval %s got %v remaining, want %v", id, got, want)
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.Get(ctx, "chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(saved) != 7 || len(result.Messages) != len(saved) {
+			t.Errorf("got %d saved messages and %d in result, want 7 each", len(saved), len(result.Messages))
+		}
+		if cfg.Timeout != 10*time.Second {
+			t.Error("run mutated the caller's timeout")
+		}
+	})
+}
+
+func TestResumeChecksBudgetBeforeApprovedTools(t *testing.T) {
+	agent := NewAgent("test")
+	agent.Tools = []tools.Tool{tools.New("lookup", "lookup", nil, func(map[string]any, tools.ContextVariables) (any, error) {
+		t.Fatal("ran a tool without a live execution budget")
+		return nil, nil
+	})}
+	state := &RunState{
+		Agent: agent, Config: &RunConfig{Timeout: time.Second}, Elapsed: time.Second,
+		PendingToolCalls: []openai.ChatCompletionMessageToolCallUnion{{
+			ID: "a", Type: "function", Function: openai.ChatCompletionMessageFunctionToolCallFunction{Name: "lookup", Arguments: "{}"},
+		}},
+	}
+	approved := map[string]*tools.ApprovalResponse{"a": {Approved: true}}
+	r := NewRunner(&openai.Client{})
+	if _, err := r.Resume(t.Context(), state, approved); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("exhausted budget returned %v, want ErrTimeout", err)
+	}
+
+	state.Config.Timeout = 0 // No runner timeout, but the caller can still cancel.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := r.Resume(ctx, state, approved); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled resume returned %v", err)
+	}
+}
+
+func TestResumeRejectsInvalidProgress(t *testing.T) {
+	r := NewRunner(&openai.Client{})
+	for _, state := range []*RunState{{SessionPrefixLen: -1}, {SessionPrefixLen: 2}, {Elapsed: -1}} {
+		if _, err := r.Resume(t.Context(), state, nil); err == nil {
+			t.Fatal("accepted invalid progress")
+		}
+	}
+}
+
+func TestNestedPauseRetainsItsOwnProgress(t *testing.T) {
+	state := &RunState{SessionPrefixLen: 3, Elapsed: time.Second}
+	nested := &ToolApprovalRequiredError{State: state}
+	recordPause(fmt.Errorf("model failed: %w", nested), 0, 0, time.Now())
+	if state.SessionPrefixLen != 3 || state.Elapsed != time.Second {
+		t.Fatal("overwrote nested run progress")
 	}
 }

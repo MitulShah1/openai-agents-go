@@ -190,6 +190,7 @@ func (r *Runner) execute(
 
 	// Apply timeout if specified
 	var cancel context.CancelFunc
+	started := time.Now()
 	ctx, cancel = executor.ApplyTimeout(ctx)
 	defer cancel()
 
@@ -218,6 +219,7 @@ func (r *Runner) execute(
 	// Execute main agent loop
 	result, err := r.executeAgentLoop(ctx, agent, messages, contextParams, config, executor, approvalHandler)
 	if err != nil {
+		recordPause(err, sessionPrefixLen, 0, started)
 		return result, err
 	}
 
@@ -363,7 +365,9 @@ func parseToolArgs(argsJSON string) map[string]any {
 // This method is used in conjunction with ToolApprovalRequiredError to implement
 // human-in-the-loop approval workflows. When Run returns a ToolApprovalRequiredError,
 // the caller makes approval decisions and passes them to Resume along with the
-// captured RunState.
+// captured RunState. Pass the same WithSession option to append only new
+// messages. The timeout covers active execution across all resumes, excluding
+// time spent waiting for approval.
 //
 // Approved tools are executed normally. Rejected tools produce a rejection message
 // that is sent back to the model so it can respond appropriately.
@@ -395,13 +399,25 @@ func (r *Runner) Resume(
 		opt(options)
 	}
 
-	config := state.Config
-	if options.config != nil {
-		config = config.Merge(options.config)
+	if state.SessionPrefixLen < 0 || state.SessionPrefixLen > len(state.Messages) || state.Elapsed < 0 {
+		return nil, fmt.Errorf("resume: invalid run progress")
 	}
+	config := state.Config
 	if config == nil {
 		config = DefaultRunConfig()
 	}
+	config = config.Merge(options.config)
+	timeout := config.Timeout
+	if timeout > 0 {
+		timeout -= state.Elapsed
+		if timeout <= 0 {
+			return nil, ErrTimeout
+		}
+	}
+	executor := runner.NewExecutor(config.MaxTurns, timeout)
+	started := time.Now()
+	ctx, cancel := executor.ApplyTimeout(ctx)
+	defer cancel()
 
 	contextParams := state.ContextVariables
 	if options.contextParams != nil {
@@ -416,6 +432,12 @@ func (r *Runner) Resume(
 	// Process pending tool calls based on approval decisions
 	var toolMessages []openai.ChatCompletionMessageParamUnion
 	for _, tc := range state.PendingToolCalls {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, ErrTimeout
+			}
+			return nil, err
+		}
 		callID := tc.ID
 		if len(callID) > runner.MaxToolCallIDLength {
 			callID = callID[:runner.MaxToolCallIDLength]
@@ -461,17 +483,13 @@ func (r *Runner) Resume(
 	copy(history, state.Messages)
 	history = append(history, toolMessages...)
 
-	executor := runner.NewExecutor(config.MaxTurns, config.Timeout)
-	var cancel context.CancelFunc
-	ctx, cancel = executor.ApplyTimeout(ctx)
-	defer cancel()
-
 	// Continue the agent loop from the saved turn count
 	result, err := r.executeAgentLoopResume(
 		ctx, state.Agent, history, contextParams, config,
 		executor, state.TurnCount, approvalHandler,
 	)
 	if err != nil {
+		recordPause(err, state.SessionPrefixLen, state.Elapsed, started)
 		return result, err
 	}
 
@@ -483,7 +501,7 @@ func (r *Runner) Resume(
 	// Save session if provided
 	if options.sess != nil {
 		sessionHandler := runner.NewSessionHandler(options.sess, options.sessionID)
-		if err := sessionHandler.SaveHistory(ctx, result.Messages); err != nil {
+		if err := sessionHandler.SaveHistory(ctx, result.Messages[state.SessionPrefixLen:]); err != nil {
 			return result, err
 		}
 	}

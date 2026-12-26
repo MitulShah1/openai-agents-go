@@ -119,6 +119,7 @@ func (r *Runner) executeStreamWithResult(
 
 	// Apply timeout
 	var cancel context.CancelFunc
+	started := time.Now()
 	ctx, cancel = executor.ApplyTimeout(ctx)
 	defer cancel()
 
@@ -159,6 +160,7 @@ func (r *Runner) executeStreamWithResult(
 		approvalHandler,
 	)
 	if err != nil {
+		recordPause(err, sessionPrefixLen, 0, started)
 		result.EmitError(err)
 		return
 	}

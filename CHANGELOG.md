@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Runner.Resume` appends only new messages to the session and shares the run timeout across approval pauses (#110).
+
 ## [v0.7.2] - 2026-07-29
 
 ### Changed
